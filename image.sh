@@ -36,10 +36,10 @@ echo "Boot.bin: $BOOT_SIZE_BYTES bytes = $BOOT_SECTORS sectors"
 echo "Disk size: $DISK_SIZE_MB MB = $DISK_SECTORS sectors"
 
 echo "Creating empty disk image..."
-dd if=/dev/zero of="$DISK_IMG" bs=1M count="$DISK_SIZE_MB" status=progress
+dd if=/dev/zero of="$DISK_IMG" bs=1m count="$DISK_SIZE_MB"
 
 echo "Writing boot.bin to first partition..."
-dd if="$BOOT_FILE" of="$DISK_IMG" bs=$SECTOR_SIZE conv=notrunc status=progress
+dd if="$BOOT_FILE" of="$DISK_IMG" bs=$SECTOR_SIZE conv=notrunc
 
 byte() { printf "\\$(printf '%03o' "$1")"; }
 

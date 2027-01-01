@@ -1,6 +1,6 @@
-CC = clang
-LD = ld.lld
-OBJCOPY = llvm-objcopy
+CC := $(shell for p in /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang /opt/homebrew/bin/clang /usr/local/bin/clang; do if [ -x "$$p" ]; then echo "$$p"; exit; fi; done; command -v clang 2>/dev/null || command -v cc 2>/dev/null)
+LD := $(shell for p in /opt/homebrew/bin/ld.lld /usr/local/bin/ld.lld /opt/homebrew/opt/llvm/bin/ld.lld /usr/local/opt/llvm/bin/ld.lld; do if [ -x "$$p" ]; then echo "$$p"; exit; fi; done; command -v ld.lld 2>/dev/null || command -v ld 2>/dev/null)
+OBJCOPY := $(shell for p in /opt/homebrew/opt/llvm/bin/llvm-objcopy /usr/local/opt/llvm/bin/llvm-objcopy /opt/homebrew/bin/llvm-objcopy /usr/local/bin/llvm-objcopy; do if [ -x "$$p" ]; then echo "$$p"; exit; fi; done; command -v llvm-objcopy 2>/dev/null || command -v objcopy 2>/dev/null)
 
 DEBUG ?= 0
 
@@ -117,7 +117,7 @@ stage2: stage2/start_loader.asm stage2/loader.c stage2/utils.c stage2/io.c stage
 	$(OBJCOPY) --strip-all kernel.elf
 
 image: file_transforms
-	@./image.sh test_files/hi.txt build/libc.elf build/test.elf build/lua.elf build/init.elf build/getty.elf build/udp_lua.elf build/socket_echo.elf build/demo1.elf build/demo2.elf build/fork_test.elf build/ping.elf $(wildcard test_files/*.lua)
+	@./image.sh test_files/hi.txt build/libc.elf build/test.elf build/lua.elf build/init.elf build/getty.elf build/udp_lua.elf build/socket_echo.elf build/fork_test.elf build/ping.elf $(wildcard test_files/*.lua)
 
 file_transforms: | $(BUILD)
 	@echo "Building libc as separate object..."
@@ -128,7 +128,6 @@ file_transforms: | $(BUILD)
 	$(CC) $(USER_CFLAGS) -c test_files/fork_test.c -o $(BUILD)/fork_test.o
 	@echo "Building socket echo test..."
 	$(CC) $(USER_CFLAGS) -c test_files/socket_echo.c -o $(BUILD)/socket_echo.o
-	@echo "Building demo programs..."
 	@echo "Building init program..."
 	$(CC) $(USER_CFLAGS) -c user/src/init.c -o $(BUILD)/init.o
 	@echo "Building UDP Lua server..."

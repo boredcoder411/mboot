@@ -17,7 +17,6 @@ static const uint32_t e1k_irq_mask =
 
 static e1k_tx_desc_t *tx_ring = NULL;
 static uint8_t (*tx_bufs)[TX_BUF_SIZE] = NULL;
-static uint32_t tx_tail = 0;
 
 static e1k_rx_desc_t *rx_ring = NULL;
 static uint8_t (*rx_bufs)[RX_BUF_SIZE] = NULL;
@@ -132,8 +131,6 @@ void e1k_tx_init(void) {
   e1k_write(E1K_TDH, 0);
   e1k_write(E1K_TDT, 0);
   e1k_mmio_post();
-
-  tx_tail = 0;
 
   uint32_t tctl = E1K_TCTL_EN | E1K_TCTL_PSP | (0x10 << E1K_TCTL_CT_SHIFT) |
                   (0x40 << E1K_TCTL_COLD_SHIFT);
@@ -378,8 +375,6 @@ int e1k_send(void *frame, size_t len) {
   }
 
   INFO("E1K", "TX complete: idx=%u, status=0x%02x", cur, desc->status);
-  tx_tail = next;
-
   return 0;
 }
 

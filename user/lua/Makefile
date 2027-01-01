@@ -1,9 +1,9 @@
 # Makefile for building Lua for the mboot OS
 # Cross-compilation with clang i386-elf target
 
-CC = clang
-LD = ld.lld
-AR = llvm-ar
+CC := $(shell for p in /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang /opt/homebrew/bin/clang /usr/local/bin/clang; do if [ -x "$$p" ]; then echo "$$p"; exit; fi; done; command -v clang 2>/dev/null || command -v cc 2>/dev/null)
+LD := $(shell for p in /opt/homebrew/bin/ld.lld /usr/local/bin/ld.lld /opt/homebrew/opt/llvm/bin/ld.lld /usr/local/opt/llvm/bin/ld.lld; do if [ -x "$$p" ]; then echo "$$p"; exit; fi; done; command -v ld.lld 2>/dev/null || command -v ld 2>/dev/null)
+AR := $(shell for p in /opt/homebrew/opt/llvm/bin/llvm-ar /usr/local/opt/llvm/bin/llvm-ar /opt/homebrew/bin/llvm-ar /usr/local/bin/llvm-ar; do if [ -x "$$p" ]; then echo "$$p"; exit; fi; done; command -v llvm-ar 2>/dev/null || command -v ar 2>/dev/null)
 RM = rm -f
 
 CFLAGS = -target i386-elf -m32 -ffreestanding -nostdlib -fno-pic -mno-red-zone \
