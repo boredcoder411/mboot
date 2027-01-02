@@ -8,11 +8,14 @@
 #define PAGE_WRITABLE 0x002
 #define PAGE_USER 0x004
 #define PAGE_SIZE_4MB 0x080
+#define PAGE_OWNED 0x200
 
 void paging_init(void);
 bool paging_is_enabled(void);
 uint32_t paging_get_directory(void);
 uint32_t paging_get_kernel_directory(void);
+uint32_t paging_alloc_page(void);
+void paging_free_page(uint32_t page);
 uint32_t paging_create_directory(void);
 uint32_t paging_clone_directory(uint32_t parent_pd);
 void paging_map_page(uint32_t pd, uint32_t vaddr, uint32_t paddr,

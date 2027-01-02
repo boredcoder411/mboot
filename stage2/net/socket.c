@@ -209,13 +209,12 @@ int socket_write(int handle, const void *buf, size_t len) {
   }
 
   /* Before receiving a datagram there is no peer to send to. Buffer output
-     for later, up to the fixed capacity; excess bytes are not retained even
-     though this implementation reports the requested length. */
+     for later and report only the number of bytes retained. */
   size_t room = SOCKET_OUT_SIZE - sock->out_len;
   size_t take = len < room ? len : room;
   memcpy(sock->outbuf + sock->out_len, buf, take);
   sock->out_len += (uint16_t)take;
-  return (int)len;
+  return (int)take;
 }
 
 int socket_sendto(int handle, const void *buf, size_t len, int flags,

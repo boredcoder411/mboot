@@ -322,6 +322,8 @@ static int device_write(int handle, const void *src, size_t size) {
     return tty_write_buf(tty, src, size);
   int udp_port = udp_tty_handle_port(handle);
   if (udp_port >= 0) {
+    if (size > UINT16_MAX)
+      return -1;
     udp_tty_t *udp_tty = udp_tty_for_port((uint16_t)udp_port);
     if (!udp_tty || !src)
       return -1;
@@ -337,7 +339,7 @@ static int device_write(int handle, const void *src, size_t size) {
     size_t take = size < room ? size : room;
     memcpy(udp_tty->outbuf + udp_tty->out_len, src, take);
     udp_tty->out_len += (uint16_t)take;
-    return (int)size;
+    return (int)take;
   }
   return -1;
 }
@@ -558,19 +560,18 @@ void vfs_fork_fds(fd_table_t *child) {
 }
 
 void vfs_exit_fds(fd_table_t *table) {
-  if (!table || !current_driver || !current_driver->close_file)
+  if (!table)
     return;
 
   for (int i = 0; i < MAX_FDS_PER_PROCESS; i++) {
     if (socket_handle_valid(table->handle[i])) {
       socket_close(table->handle[i]);
-      table->handle[i] = VFS_EMPTY_HANDLE;
-    } else if (table->handle[i] >= 0) {
+    } else if (table->handle[i] >= 0 && current_driver &&
+               current_driver->close_file) {
       current_driver->close_file(table->handle[i]);
-      table->handle[i] = VFS_EMPTY_HANDLE;
     } else if (table->handle[i] < VFS_EMPTY_HANDLE) {
       device_close(table->handle[i]);
-      table->handle[i] = VFS_EMPTY_HANDLE;
     }
+    table->handle[i] = VFS_EMPTY_HANDLE;
   }
 }

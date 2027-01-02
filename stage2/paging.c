@@ -39,10 +39,7 @@ static inline void write_cr4(uint32_t value) {
 }
 
 void paging_init(void) {
-  /* Page directories must be 4 KiB aligned; keep enough heap space to
-     align the returned address without depending on kmalloc's alignment. */
-  uintptr_t raw_page_directory = (uintptr_t)kmalloc(PAGE_SIZE * 2);
-  page_directory = (uint32_t *)align_up_uintptr(raw_page_directory, PAGE_SIZE);
+  page_directory = (uint32_t *)paging_alloc_page();
 
   /* Map every 4 MiB virtual range to the same physical address. This is an
      address-space mapping, not a claim that all 4 GiB are backed by RAM. */
@@ -65,13 +62,22 @@ uint32_t paging_get_directory(void) { return read_cr3(); }
 
 uint32_t paging_get_kernel_directory(void) { return (uint32_t)page_directory; }
 
-static uint32_t alloc_aligned_page(void) {
-  uintptr_t raw = (uintptr_t)kmalloc(PAGE_SIZE * 2);
-  return (uint32_t)align_up_uintptr(raw, PAGE_SIZE);
+uint32_t paging_alloc_page(void) {
+  uintptr_t raw = (uintptr_t)kmalloc(PAGE_SIZE * 2 + sizeof(uint32_t));
+  uint32_t page =
+      (uint32_t)align_up_uintptr(raw + sizeof(uint32_t), PAGE_SIZE);
+  ((uint32_t *)page)[-1] = (uint32_t)raw;
+  memset((void *)page, 0, PAGE_SIZE);
+  return page;
+}
+
+void paging_free_page(uint32_t page) {
+  if (page)
+    kfree((void *)(uintptr_t)((uint32_t *)page)[-1]);
 }
 
 uint32_t paging_create_directory(void) {
-  uint32_t dir = alloc_aligned_page();
+  uint32_t dir = paging_alloc_page();
   memcpy((void *)dir, (void *)page_directory, PAGE_SIZE);
   return dir;
 }
@@ -90,7 +96,7 @@ void paging_map_page(uint32_t pd, uint32_t vaddr, uint32_t paddr,
   /* Split the identity-mapped large page before replacing one 4 KiB slot;
      retain identity mappings for the other slots in this directory entry. */
   if (entry & PAGE_SIZE_4MB) {
-    uint32_t table = alloc_aligned_page();
+    uint32_t table = paging_alloc_page();
     uint32_t phys_base = entry & 0xFFC00000U;
     for (uint32_t i = 0; i < 1024; ++i) {
       ((uint32_t *)table)[i] =
@@ -125,9 +131,10 @@ uint32_t paging_clone_directory(uint32_t parent_pd) {
          contents to a new physical page. PAGE_USER is used here as the mark
          for pages to clone, not as an effective ring-0 protection boundary. */
       uint32_t vaddr = (dir_idx << 22) | (table_idx << 12);
-      uint32_t new_page = alloc_aligned_page();
+      uint32_t new_page = paging_alloc_page();
       memcpy((void *)new_page, (void *)(pte & 0xFFFFF000U), PAGE_SIZE);
-      paging_map_page(new_dir, vaddr, new_page, pte & 0xFFF);
+      paging_map_page(new_dir, vaddr, new_page,
+                      (pte & 0xFFF) | PAGE_OWNED);
     }
   }
 
@@ -137,8 +144,6 @@ uint32_t paging_clone_directory(uint32_t parent_pd) {
 void paging_switch(uint32_t pd) { write_cr3(pd); }
 
 void paging_free_directory(uint32_t pd) {
-  /* This clears mappings but does not reclaim their backing allocations or
-     the page tables themselves. Repeated fork/exec can therefore leak RAM. */
   if (!pd || pd == (uint32_t)page_directory)
     return;
   uint32_t *dir = (uint32_t *)pd;
@@ -149,11 +154,13 @@ void paging_free_directory(uint32_t pd) {
     uint32_t *table = (uint32_t *)(entry & 0xFFFFF000U);
     for (uint32_t table_idx = 0; table_idx < 1024; ++table_idx) {
       uint32_t pte = table[table_idx];
-      if (!(pte & PAGE_PRESENT) || !(pte & PAGE_USER))
-        continue;
-      table[table_idx] = 0;
+      if ((pte & (PAGE_PRESENT | PAGE_OWNED)) ==
+          (PAGE_PRESENT | PAGE_OWNED)) {
+        paging_free_page(pte & 0xFFFFF000U);
+      }
     }
     dir[dir_idx] = page_directory[dir_idx];
+    paging_free_page(entry & 0xFFFFF000U);
   }
-  (void)pd;
+  paging_free_page(pd);
 }

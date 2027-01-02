@@ -72,6 +72,11 @@ block_header_t *free_list_head = NULL;
 uintptr_t bump_next = 0;
 
 void init_alloc(uint16_t count, e820_entry_t *entries) {
+  if (!entries || count == 0) {
+    ERROR("MEM", "No E820 memory map entries");
+    HALT();
+  }
+
   dump_mmap(count, entries);
   check_overlaps(count, entries);
   uint64_t size = calculate_total_size(count, entries);
@@ -79,19 +84,36 @@ void init_alloc(uint16_t count, e820_entry_t *entries) {
 
   /* Select one region for the heap, rather than combining all usable E820
      entries. Its bounds determine where the bump allocator may grow. */
-  uint16_t biggest_index = 0;
+  uint64_t biggest_start = 0;
+  uint64_t biggest_end = 0;
 
   for (uint16_t i = 0; i < count; i++) {
-    if ((entries[i].type == 1) &&
-        (entries[i].length > entries[biggest_index].length)) {
-      biggest_index = i;
+    if (entries[i].type != 1 || entries[i].length == 0 ||
+        entries[i].base > UINT64_MAX - entries[i].length)
+      continue;
+
+    uint64_t start = entries[i].base;
+    uint64_t end = entries[i].base + entries[i].length;
+    if (start < 0x00100000U)
+      start = 0x00100000U;
+    if (end > UINT32_MAX)
+      end = UINT32_MAX;
+    if (end > start && end - start > biggest_end - biggest_start) {
+      biggest_start = start;
+      biggest_end = end;
     }
   }
 
-  free_ram = entries[biggest_index].base;
-  free_ram_end = entries[biggest_index].base + entries[biggest_index].length;
+  if (biggest_end <= biggest_start) {
+    ERROR("MEM", "No usable E820 memory below 4 GiB");
+    HALT();
+  }
+
+  free_ram = (uintptr_t)biggest_start;
+  free_ram_end = (uintptr_t)biggest_end;
 
   bump_next = free_ram;
+  free_list_head = NULL;
 }
 
 void *memset(void *buf, uint8_t c, size_t n) {

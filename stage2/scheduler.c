@@ -16,11 +16,34 @@ static tcb_t *current_task;
 static tcb_t *idle_task;
 static uint32_t next_pid;
 
-static char *copy_arg(const char *arg) {
-  int len = strlen(arg);
-  char *copy = (char *)kmalloc((uint32_t)len + 1);
-  memcpy(copy, arg, (size_t)len + 1);
-  return copy;
+static uint32_t *build_arg_stack(uint8_t *stack, int argc, char **argv) {
+  uint32_t arg_ptrs[MAX_TASK_ARGS];
+  int count = 0;
+  while (count < argc && argv && argv[count])
+    count++;
+
+  uintptr_t stack_low = (uintptr_t)stack;
+  uintptr_t cursor = stack_low + TASK_STACK_SIZE;
+  for (int i = count - 1; i >= 0; --i) {
+    size_t len = strlen(argv[i]) + 1;
+    if (len > cursor - stack_low)
+      return NULL;
+    cursor -= len;
+    memcpy((void *)cursor, argv[i], len);
+    arg_ptrs[i] = (uint32_t)cursor;
+  }
+
+  cursor &= ~(uintptr_t)3;
+  if (cursor < stack_low + (uintptr_t)(count + 3) * sizeof(uint32_t))
+    return NULL;
+
+  uint32_t *sp = (uint32_t *)cursor;
+  *--sp = 0;
+  *--sp = 0;
+  for (int i = count - 1; i >= 0; --i)
+    *--sp = arg_ptrs[i];
+  *--sp = (uint32_t)count;
+  return sp;
 }
 
 static void task_init_fds(tcb_t *tcb) {
@@ -37,14 +60,7 @@ static uint32_t page_align_up(uint32_t x) {
 }
 
 static void *alloc_user_page(void) {
-  /* kmalloc only promises its own small alignment, whereas a page table
-     stores a physical address with its low 12 bits reserved for flags.
-     Overallocate and round up so the mapped address is page aligned. The
-     original allocation pointer is not retained for later freeing. */
-  uintptr_t raw = (uintptr_t)kmalloc(PAGE_SIZE * 2);
-  void *page = (void *)align_up_uintptr(raw, PAGE_SIZE);
-  memset(page, 0, PAGE_SIZE);
-  return page;
+  return (void *)(uintptr_t)paging_alloc_page();
 }
 
 fd_table_t *scheduler_current_fds(void) {
@@ -66,20 +82,37 @@ tcb_t *scheduler_find_by_pid(int pid) {
 }
 
 /* Waiters sleep on the PID encoded as a wait object; exit wakes that key.
-   This small interface returns the exit code directly and does not reap. */
+   The exited task is unlinked and its owned resources are reclaimed here. */
 int scheduler_wait_pid(int pid) {
   if (pid < 0)
     return -1;
-  tcb_t *child = scheduler_find_by_pid(pid);
-  if (!child)
-    return -1;
-  if (child->state == TASK_EXITED)
-    return child->exit_code;
-  scheduler_block((void *)(uintptr_t)pid);
-  child = scheduler_find_by_pid(pid);
-  if (!child)
-    return -1;
-  return child->exit_code;
+  for (;;) {
+    CLI();
+    tcb_t *child = scheduler_find_by_pid(pid);
+    if (!child || child == idle_task || child == current_task) {
+      STI();
+      return -1;
+    }
+    if (child->state == TASK_EXITED) {
+      tcb_t *prev = idle_task;
+      while (prev->next != child && prev->next != idle_task)
+        prev = prev->next;
+      if (prev->next != child) {
+        STI();
+        return -1;
+      }
+
+      int exit_code = child->exit_code;
+      prev->next = child->next;
+      paging_free_directory(child->cr3);
+      if (child->stack_base)
+        kfree((void *)(uintptr_t)child->stack_base);
+      kfree(child);
+      STI();
+      return exit_code;
+    }
+    scheduler_block((void *)(uintptr_t)pid);
+  }
 }
 
 uint32_t scheduler_exec_replace(uint32_t entry, const user_segment_t *segments,
@@ -94,34 +127,18 @@ uint32_t scheduler_exec_replace(uint32_t entry, const user_segment_t *segments,
   if (!segments || segment_count <= 0)
     return 0;
 
-  /* The caller's argument pointers belong to the old image, so copy the
-     strings before switching page directories. */
-  char *kargv[MAX_TASK_ARGS];
-  int kargc = 0;
-  for (int i = 0; i < argc && i < MAX_TASK_ARGS; i++) {
-    if (!argv || !argv[i])
-      break;
-    kargv[i] = copy_arg(argv[i]);
-    if (!kargv[i])
-      return 0;
-    kargc++;
-  }
-
   uint32_t old_cr3 = current_task->cr3;
-  /* This temporary clone is created and immediately cleared by the current
-     implementation. It is not the new executable image, and cleanup does
-     not reclaim all allocations made for the clone. */
-  uint32_t clone_tmp = paging_clone_directory(old_cr3);
-  (void)clone_tmp;
-  paging_free_directory(clone_tmp);
-
-  uint32_t new_cr3 = paging_create_directory();
-
   uint32_t image_base = 0xFFFFFFFFU;
   uint32_t image_end = 0;
   /* Determine one page-aligned span enclosing every PT_LOAD segment. This
      also allocates pages for any holes between segments. */
   for (int i = 0; i < segment_count; i++) {
+    if (segments[i].memsz == 0 || segments[i].filesz > segments[i].memsz ||
+        segments[i].vaddr > UINT32_MAX - segments[i].memsz ||
+        segments[i].vaddr + segments[i].memsz > 0xFFFFF000U ||
+        (segments[i].filesz && !segments[i].data)) {
+      return 0;
+    }
     uint32_t seg_base = page_align_down(segments[i].vaddr);
     uint32_t seg_end = page_align_up(segments[i].vaddr + segments[i].memsz);
     if (seg_base < image_base)
@@ -132,17 +149,20 @@ uint32_t scheduler_exec_replace(uint32_t entry, const user_segment_t *segments,
   if (image_base >= image_end)
     return 0;
 
+  uint32_t new_cr3 = paging_create_directory();
   /* Allocate the full page-aligned span, including gaps between segments.
      Zeroed pages also supply the ELF memory beyond each segment's filesz. */
   uint32_t page_count = (image_end - image_base) / PAGE_SIZE;
   uint32_t *image_pages = (uint32_t *)kmalloc(page_count * sizeof(uint32_t));
-  if (!image_pages)
+  if (!image_pages) {
+    paging_free_directory(new_cr3);
     return 0;
+  }
   for (uint32_t i = 0; i < page_count; i++) {
     void *page = alloc_user_page();
     image_pages[i] = (uint32_t)page;
     paging_map_page(new_cr3, image_base + i * PAGE_SIZE, image_pages[i],
-                    PAGE_USER | PAGE_WRITABLE);
+                    PAGE_USER | PAGE_WRITABLE | PAGE_OWNED);
   }
 
   /* The new directory is not active yet. Copy through the physical page
@@ -164,30 +184,22 @@ uint32_t scheduler_exec_replace(uint32_t entry, const user_segment_t *segments,
     }
   }
 
-  /* The stack allocation is mapped at the same numeric address in the new
-     directory. A forked child has stack_base == 0 and needs a fresh stack. */
-  uint32_t stack_base = current_task->stack_base;
-  if (stack_base == 0) {
-    uint8_t *new_stack = (uint8_t *)kmalloc(TASK_STACK_SIZE);
-    if (!new_stack)
-      return 0;
-    stack_base = (uint32_t)new_stack;
-    current_task->stack_base = stack_base;
-  }
+  /* Use a fresh stack so constructing argv never overwrites the active
+     syscall stack. The old stack is released after the assembly switches. */
+  uint8_t *new_stack = (uint8_t *)kmalloc(TASK_STACK_SIZE);
+  uint32_t stack_base = (uint32_t)new_stack;
   for (uint32_t addr = stack_base & 0xFFFFF000U;
        addr < stack_base + TASK_STACK_SIZE; addr += PAGE_SIZE) {
     paging_map_page(new_cr3, addr, addr, PAGE_USER | PAGE_WRITABLE);
   }
 
-  /* After the saved registers and iret frame are consumed, crt0 sees argc
-     followed by argv pointers and a null terminator at the top of stack. */
-  uint32_t *sp = (uint32_t *)(stack_base + TASK_STACK_SIZE);
-  *--sp = 0;
-  *--sp = 0;
-  for (int i = kargc - 1; i >= 0; --i) {
-    *--sp = (uint32_t)kargv[i];
+  uint32_t *sp = build_arg_stack(new_stack, argc, argv);
+  if (!sp) {
+    paging_free_directory(new_cr3);
+    kfree(image_pages);
+    kfree(new_stack);
+    return 0;
   }
-  *--sp = (uint32_t)kargc;
   *--sp = 0x00000202;
   *--sp = GDT_CODE_SEG;
   *--sp = entry;
@@ -205,15 +217,16 @@ uint32_t scheduler_exec_replace(uint32_t entry, const user_segment_t *segments,
 
   /* Commit the replacement only after building its image and initial frame.
      The task keeps its PID and, unless a TTY is supplied, its descriptors. */
+  CLI();
   current_task->cr3 = new_cr3;
   current_task->esp = new_sp;
+  current_task->deferred_cr3 = old_cr3;
+  current_task->deferred_stack = current_task->stack_base;
+  current_task->stack_base = stack_base;
   if (tty >= 0) {
     current_task->tty = tty;
     vfs_bind_tty(&current_task->fds, tty);
   }
-
-  paging_switch(new_cr3);
-  paging_free_directory(old_cr3);
 
   if (r) {
     r->eip = entry;
@@ -231,6 +244,22 @@ uint32_t scheduler_exec_replace(uint32_t entry, const user_segment_t *segments,
        image_end - image_base);
 
   return new_sp;
+}
+
+void scheduler_activate_exec(void) {
+  if (!current_task)
+    return;
+
+  uint32_t old_cr3 = current_task->deferred_cr3;
+  uint32_t old_stack = current_task->deferred_stack;
+  current_task->deferred_cr3 = 0;
+  current_task->deferred_stack = 0;
+  if (current_task->cr3 != paging_get_directory())
+    paging_switch(current_task->cr3);
+  if (old_cr3)
+    paging_free_directory(old_cr3);
+  if (old_stack)
+    kfree((void *)(uintptr_t)old_stack);
 }
 
 int scheduler_current_tty(void) { return current_task ? current_task->tty : 0; }
@@ -256,6 +285,8 @@ void scheduler_init(void) {
   current_task->pid = next_pid++;
   current_task->stack_base = 0;
   current_task->cr3 = paging_get_kernel_directory();
+  current_task->deferred_cr3 = 0;
+  current_task->deferred_stack = 0;
   current_task->tty = 0;
   current_task->exit_code = 0;
   current_task->wait_obj = NULL;
@@ -293,6 +324,8 @@ int create_task(void (*func)(void)) {
   tcb->pid = next_pid++;
   tcb->stack_base = (uint32_t)stack;
   tcb->cr3 = paging_get_kernel_directory();
+  tcb->deferred_cr3 = 0;
+  tcb->deferred_stack = 0;
   tcb->tty = scheduler_current_tty();
   tcb->exit_code = 0;
   tcb->wait_obj = NULL;
@@ -328,15 +361,16 @@ int create_user_task_from_segments(uint32_t entry,
   if (!segments || segment_count <= 0)
     return -1;
 
-  tcb_t *tcb = (tcb_t *)kmalloc(sizeof(tcb_t));
-  uint8_t *stack = (uint8_t *)kmalloc(TASK_STACK_SIZE);
-  uint32_t dir = paging_create_directory();
-
   /* As in exec, copy each segment to zero-filled physical pages. Zero fill
      provides the ELF memory beyond filesz, including typical .bss data. */
   uint32_t image_base = 0xFFFFFFFFU;
   uint32_t image_end = 0;
   for (int i = 0; i < segment_count; i++) {
+    if (segments[i].memsz == 0 || segments[i].filesz > segments[i].memsz ||
+        segments[i].vaddr > UINT32_MAX - segments[i].memsz ||
+        segments[i].vaddr + segments[i].memsz > 0xFFFFF000U ||
+        (segments[i].filesz && !segments[i].data))
+      return -1;
     uint32_t seg_base = page_align_down(segments[i].vaddr);
     uint32_t seg_end = page_align_up(segments[i].vaddr + segments[i].memsz);
     if (seg_base < image_base)
@@ -347,13 +381,16 @@ int create_user_task_from_segments(uint32_t entry,
   if (image_base >= image_end)
     return -1;
 
+  tcb_t *tcb = (tcb_t *)kmalloc(sizeof(tcb_t));
+  uint8_t *stack = (uint8_t *)kmalloc(TASK_STACK_SIZE);
+  uint32_t dir = paging_create_directory();
   uint32_t page_count = (image_end - image_base) / PAGE_SIZE;
   uint32_t *image_pages = (uint32_t *)kmalloc(page_count * sizeof(uint32_t));
   for (uint32_t i = 0; i < page_count; i++) {
     void *page = alloc_user_page();
     image_pages[i] = (uint32_t)page;
     paging_map_page(dir, image_base + i * PAGE_SIZE, image_pages[i],
-                    PAGE_USER | PAGE_WRITABLE);
+                    PAGE_USER | PAGE_WRITABLE | PAGE_OWNED);
   }
 
   for (int i = 0; i < segment_count; i++) {
@@ -378,18 +415,17 @@ int create_user_task_from_segments(uint32_t entry,
     paging_map_page(dir, addr, addr, PAGE_USER | PAGE_WRITABLE);
   }
 
-  /* Below argc/argv, synthesize the register frame expected by irq.asm.
-     iret consumes entry, code selector and EFLAGS (0x202 enables IRQs),
-     leaving argc at the top of the stack for user/src/crt0.s. */
-  uint32_t *sp = (uint32_t *)(stack + TASK_STACK_SIZE);
-
-  *--sp = 0;
-  *--sp = 0;
-  for (int i = argc - 1; i >= 0; --i) {
-    *--sp = (uint32_t)copy_arg(argv[i]);
+  uint32_t *sp = build_arg_stack(stack, argc, argv);
+  if (!sp) {
+    paging_free_directory(dir);
+    kfree(image_pages);
+    kfree(stack);
+    kfree(tcb);
+    return -1;
   }
-  *--sp = (uint32_t)argc;
 
+  /* iret consumes entry, code selector and EFLAGS, leaving argc at the
+     top of the stack for user/src/crt0.s. */
   *--sp = 0x00000202;
   *--sp = GDT_CODE_SEG;
   *--sp = entry;
@@ -408,6 +444,8 @@ int create_user_task_from_segments(uint32_t entry,
   tcb->pid = next_pid++;
   tcb->stack_base = (uint32_t)stack;
   tcb->cr3 = dir;
+  tcb->deferred_cr3 = 0;
+  tcb->deferred_stack = 0;
   tcb->exit_code = 0;
   tcb->wait_obj = NULL;
   task_init_fds(tcb);
@@ -539,6 +577,8 @@ int fork_current(registers_t *r) {
   child->pid = next_pid++;
   child->stack_base = 0;
   child->cr3 = dir;
+  child->deferred_cr3 = 0;
+  child->deferred_stack = 0;
   child->tty = current_task->tty;
   child->exit_code = 0;
   child->wait_obj = NULL;
@@ -566,11 +606,9 @@ void scheduler_exit_current(int exit_code) {
 }
 
 void task_exit(void) {
-  current_task->state = TASK_EXITED;
-  current_task->exit_code = 0;
-  scheduler_wake((void *)(uintptr_t)current_task->pid);
-  INFO("SCHED", "Task PID %u exited", current_task->pid);
-  while (1) {
+  scheduler_exit_current(0);
+  scheduler_switch();
+  for (;;) {
     asm volatile("cli; hlt");
   }
 }

@@ -36,7 +36,6 @@ stage2: stage2/start_loader.asm stage2/loader.c stage2/utils.c stage2/io.c stage
 	nasm -f elf stage2/cpu/interrupts/idt.asm -o $(BUILD)/idt_s.o
 	nasm -f elf stage2/cpu/interrupts/isr.asm -o $(BUILD)/isr_s.o
 	nasm -f elf stage2/cpu/interrupts/irq.asm -o $(BUILD)/irq_s.o
-	nasm -f elf stage2/elf_trampoline.asm -o $(BUILD)/elf_trampoline.o
 	nasm -f elf stage2/sched_switch.asm -o $(BUILD)/sched_switch.o
 	
 	$(CC) $(CFLAGS) stage2/loader.c -o $(BUILD)/loader.o
@@ -106,7 +105,6 @@ stage2: stage2/start_loader.asm stage2/loader.c stage2/utils.c stage2/io.c stage
 		$(BUILD)/net.o \
 		$(BUILD)/vfs.o \
 		$(BUILD)/elf.o \
-		$(BUILD)/elf_trampoline.o \
 		$(BUILD)/gdt.o \
 		$(BUILD)/scheduler.o \
 		$(BUILD)/sched_switch.o \

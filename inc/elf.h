@@ -58,11 +58,6 @@ typedef struct {
   uint32_t sh_entsize;
 } __attribute__((packed)) Elf32_Shdr;
 
-typedef void (*entry_point_t)(void);
-
-int load_elf(void *file_data);
 int spawn_elf(const char *path, int argc, char **argv, int tty);
 uint32_t exec_elf(const char *path, int argc, char **argv, int tty,
                   registers_t *r);
-void jump_to_entry(void *elf_data);
-void run_elf_with_args(void *elf_data, int argc, char **argv);

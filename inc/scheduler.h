@@ -22,6 +22,8 @@ typedef struct task_control_block {
   uint32_t pid;
   uint32_t stack_base;
   uint32_t cr3;
+  uint32_t deferred_cr3;
+  uint32_t deferred_stack;
   int tty;
   fd_table_t fds;
   void *wait_obj;
@@ -50,6 +52,7 @@ void scheduler_init();
 void scheduler_exit_current(int exit_code);
 void task_exit() __attribute__((noreturn));
 uint32_t scheduler_tick(registers_t *r);
+void scheduler_activate_exec(void);
 fd_table_t *scheduler_current_fds(void);
 int scheduler_current_tty(void);
 int scheduler_set_tty(int tty);

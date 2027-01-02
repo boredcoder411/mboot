@@ -3,6 +3,7 @@
 [global idt_load]
 [global syscall_handler]
 [extern syscall_dispatch]
+[extern scheduler_activate_exec]
 
 %macro pusha_c 0
     push eax
@@ -45,6 +46,11 @@ syscall_handler:
     call syscall_dispatch
     add esp, 4
     mov esp, eax
+    ; exec returns a frame in the replacement image. Switch CR3 only after
+    ; moving to that frame's stack, then release the old address space.
+    sub esp, 4
+    call scheduler_activate_exec
+    add esp, 4
 
     popa_c
     add esp, 8
